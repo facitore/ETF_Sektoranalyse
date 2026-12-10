@@ -17,6 +17,7 @@ NAMES = {'XLB': 'Materials', 'XLC': 'Communication', 'XLE': 'Energy', 'XLF': 'Fi
          'XLK': 'Technology', 'XLP': 'Staples', 'XLRE': 'Real Estate', 'XLU': 'Utilities', 'XLV': 'Health Care',
          'XLY': 'Discretionary', '^GSPC': 'S&P 500', '^IXIC': 'Nasdaq Comp.'}
 UP, DN = '#26a69a', '#ef5350'
+SSGA = {'XLB', 'XLC', 'XLE', 'XLF', 'XLI', 'XLK', 'XLP', 'XLRE', 'XLU', 'XLV', 'XLY', '^GSPC'}
 UA = {'User-Agent': 'Mozilla/5.0'}
 
 # ---------------------------------------------------------------- Daten
@@ -174,8 +175,8 @@ def get_holdings(etf, demo):
     """-> (Liste (Ticker, Name, Gewicht), Stand). Wirft bei Fehlern."""
     if demo:
         return [('DM%02d' % i, 'Demo Company %d' % i, 10.0 - i * .2) for i in range(40)], 'demo'
-    if etf.startswith('^') and etf != '^GSPC':
-        raise RuntimeError('Für diesen Index sind keine Positionsdaten verfügbar')
+    if etf not in SSGA:
+        raise RuntimeError('Positionsdaten gibt es nur für die SPDR-Sektor-ETFs und den S&P 500. Für %s ist nur der Chart verfügbar.' % etf)
     url = 'https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-%s.xlsx' % {'^GSPC': 'spy'}.get(etf, etf.lower())
     req = urllib.request.Request(url, headers={
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
@@ -191,6 +192,13 @@ def holdings_table(rows, n, demo):
     with ThreadPoolExecutor(8) as ex:
         dfs = list(ex.map(lambda r: bars_raw(r[0], 420, demo), rows))
     return [{'Ticker': t, 'Name': nm, 'w': w, **qrow(df)} for (t, nm, w), df in zip(rows, dfs)]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def sector_rows(items, demo):
+    with ThreadPoolExecutor(6) as ex:
+        dfs = list(ex.map(lambda it: bars_raw(it[0], 420, demo), items))
+    return [{'Ticker': s, 'Name': n, **qrow(d)} for (s, n), d in zip(items, dfs)]
 
 
 # ---------------------------------------------------------------- Tabelle
@@ -220,6 +228,36 @@ def make_table(rows, cols):
     return df, sty
 
 
+RISE = {'chg_pct', 'chg', 'w1', 'm1', 'ytd', 'y1'}  # Spalten, in denen "steigend" Sinn ergibt
+
+
+def summary_table(df, cols):
+    """Eine Zeile 'steigend/gesamt' je Zeitraum (gesamt = Positionen mit Kurs in dieser Spalte). Gleiche Spalten wie die Tabelle."""
+    row = {'Ticker': '↑ / ges.', 'Name': 'steigend / gesamt'}
+    for c in cols:
+        if COLS[c] in RISE:
+            v = df[c].dropna()
+            row[c] = '%d/%d' % ((v > 0).sum(), len(v))
+        else:
+            row[c] = ''
+    sdf = pd.DataFrame([row], columns=['Ticker', 'Name'] + list(cols))
+
+    def color(v):
+        try:
+            up, tot = (int(x) for x in v.split('/'))
+        except ValueError:
+            return ''
+        return 'color:%s;font-weight:bold' % (UP if tot and up * 2 > tot else DN if tot and up * 2 < tot else '#d1d4dc')
+    return sdf.style.map(color, subset=[c for c in cols if COLS[c] in RISE])
+
+
+def table_cfg(cols):
+    """Feste Spaltenbreiten, damit Summenzeile und Tabelle untereinander ausgerichtet sind."""
+    cfg = {'Ticker': st.column_config.Column(width='small'), 'Name': st.column_config.Column(width='medium')}
+    cfg.update({c: st.column_config.Column(width='small') for c in cols})
+    return cfg
+
+
 # ---------------------------------------------------------------- Chart + Zeichnungen
 TOOLS = {'tl': 'Trendlinie', 'ray': 'Strahl', 'h': 'Horizontale', 'hray': 'Horizontaler Strahl', 'vr': 'Vertikale',
          'fib': 'Fibonacci', 'fibx': 'Fib-Extension', 'rect': 'Rechteck', 'txt': 'Text'}
@@ -228,6 +266,7 @@ FIB, FX = [0, .236, .382, .5, .618, .786, 1], [0, .382, .618, 1, 1.618, 2.618]
 FIBC = ['#787b86', '#f44336', '#ff9800', '#4caf50', '#009688', '#2196f3', '#787b86']
 FXC = ['#787b86', '#ff9800', '#4caf50', '#2196f3', '#f44336', '#9c27b0']
 VIEW = {'D': 250, 'W': 260, 'M': 120}
+KEEP = {'D': 1500, 'W': 1040, 'M': 400}  # so viele Balken werden an den Browser geschickt
 PAD = {'D': 14, 'W': 70, 'M': 300}  # Leerraum rechts in Tagen
 
 
@@ -297,6 +336,8 @@ def add_drawing(fig, d, x_left, x_right):
 
 def make_fig(df, title, tf, kind, mas, drawings):
     b = agg(df, tf)
+    mser = [ma_series(b['c'], m['t'], m['n']) for m in mas]
+    b, mser = b.iloc[-KEEP[tf]:], [x.iloc[-KEEP[tf]:] for x in mser]
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[.8, .2], vertical_spacing=.02)
     if kind == 'candle':
         fig.add_trace(go.Candlestick(x=b.index, open=b['o'], high=b['h'], low=b['l'], close=b['c'], name=title,
@@ -305,8 +346,8 @@ def make_fig(df, title, tf, kind, mas, drawings):
         fig.add_trace(go.Scatter(x=b.index, y=b['c'], mode='lines', line=dict(color='#2962ff', width=2), name=title), row=1, col=1)
     fig.add_trace(go.Bar(x=b.index, y=b['v'], marker_color=[UP if c >= o else DN for o, c in zip(b['o'], b['c'])], opacity=.4,
                          name='Volumen', showlegend=False), row=2, col=1)
-    for m in mas:
-        fig.add_trace(go.Scatter(x=b.index, y=ma_series(b['c'], m['t'], m['n']), mode='lines', line=dict(color=m['c'], width=1),
+    for m, ser in zip(mas, mser):
+        fig.add_trace(go.Scatter(x=b.index, y=ser, mode='lines', line=dict(color=m['c'], width=1),
                                  name='%s %d' % (m['t'], m['n'])), row=1, col=1)
     last = b.index[-1]
     view = b.iloc[-VIEW[tf]:]
@@ -340,6 +381,8 @@ def default_points(tool, df):
 
 
 # ---------------------------------------------------------------- Login + Speicher
+DEFAULT_COLS = ['Tag %', '1W %', '1M %', 'YTD %']
+MA_COLORS = ['#ff9800', '#2962ff', '#e91e63', '#9c27b0', '#00bcd4', '#8bc34a']
 DEFAULT_MA = [{'t': 'SMA', 'n': 50, 'c': '#ff9800'}, {'t': 'SMA', 'n': 200, 'c': '#2962ff'}]
 LOCAL_DIR = os.environ.get('SEKTOR_DATA', 'userdata')  # nur Notbehelf: auf der Community Cloud nicht dauerhaft
 
@@ -438,11 +481,18 @@ def store_save(user, data):
     json.dump(data, open(_local_path(user), 'w', encoding='utf-8'))
 
 
+def visible_names():
+    """Standard-ETFs (ohne die entfernten) plus selbst hinzugefuegte Symbole."""
+    ss = st.session_state
+    hid = set(ss.get('hidden', []))
+    return {**{k: v for k, v in NAMES.items() if k not in hid}, **ss['extra']}
+
+
 def load_user(user):
     ss = st.session_state
     if ss.get('loaded') == user:
         return
-    for k in ('ma', 'extra', 'draw', 'pref'):
+    for k in ('ma', 'extra', 'draw', 'pref', 'hidden'):
         ss.pop(k, None)
     try:
         data, ss['store_ok'], ss['store_err'] = store_load(user), True, None
@@ -450,7 +500,17 @@ def load_user(user):
         data, ss['store_ok'], ss['store_err'] = {}, False, 'Einstellungen konnten nicht geladen werden: %s' % e
     ss['ma'] = data.get('ma') or [dict(m) for m in DEFAULT_MA]
     ss['extra'], ss['draw'], ss['pref'] = data.get('extra') or {}, data.get('draw') or {}, data.get('pref') or {}
-    ss['saved'] = json.dumps({'ma': ss['ma'], 'extra': ss['extra'], 'draw': ss['draw'], 'pref': ss['pref']}, sort_keys=True)
+    ss['hidden'] = [h for h in (data.get('hidden') or []) if h in NAMES]
+    ss['saved'] = json.dumps({'ma': ss['ma'], 'extra': ss['extra'], 'draw': ss['draw'], 'pref': ss['pref'], 'hidden': ss['hidden']}, sort_keys=True)
+    pf, nm = ss['pref'], visible_names()
+    ss['etf'] = pf['etf'] if pf.get('etf') in nm else ('XLK' if 'XLK' in nm else next(iter(nm)))
+    ss['tf'] = pf['tf'] if pf.get('tf') in ('D', 'W', 'M') else 'D'
+    ss['kind'] = pf['kind'] if pf.get('kind') in ('candle', 'line') else 'candle'
+    ss['nmax'] = min(120, max(10, int(round(int(pf.get('nmax', 50)) / 10) * 10)))
+    old = pf.get('cols', DEFAULT_COLS)
+    old = DEFAULT_COLS if set(old) == {'1W %', 'YTD %', 'Tag %'} else old
+    ss['cols'] = [c for c in COLS if c in old]
+    ss['demo'], ss['mt'], ss['mn'], ss['new_ticker'], ss['add_err'] = False, 'SMA', 20, '', None
     ss['loaded'] = user
 
 
@@ -458,7 +518,7 @@ def persist(user):
     ss = st.session_state
     if ss.get('loaded') != user or not ss.get('store_ok'):
         return
-    data = {'ma': ss['ma'], 'extra': ss['extra'], 'draw': ss['draw'], 'pref': ss.get('pref', {})}
+    data = {'ma': ss['ma'], 'extra': ss['extra'], 'draw': ss['draw'], 'pref': ss.get('pref', {}), 'hidden': ss.get('hidden', [])}
     blob = json.dumps(data, sort_keys=True)
     if blob == ss.get('saved'):
         return
@@ -469,59 +529,139 @@ def persist(user):
         ss['store_err'] = 'Speichern fehlgeschlagen: %s' % e
 
 
+# ---------------------------------------------------------------- Callbacks (laufen VOR dem Neuaufbau der Seite -> ein Klick genuegt)
+def cb_add_ma():
+    ss = st.session_state
+    ss['ma'].append({'t': ss['mt'], 'n': int(ss['mn']), 'c': MA_COLORS[len(ss['ma']) % len(MA_COLORS)]})
+
+
+def cb_rm_ma(i):
+    if 0 <= i < len(st.session_state['ma']):
+        st.session_state['ma'].pop(i)
+
+
+def cb_clear():
+    st.cache_data.clear()
+
+
+def cb_logout():
+    ss = st.session_state
+    for k in list(ss.keys()):
+        del ss[k]
+
+
+def cb_add_ticker():
+    ss = st.session_state
+    new, ss['add_err'] = (ss.get('new_ticker') or '').strip().upper(), None
+    if not re.fullmatch(r'[\^A-Z0-9.=\-]{1,12}', new):
+        ss['add_err'] = 'Bitte einen gültigen Ticker eingeben (z. B. QQQ).'
+        return
+    if new in NAMES or new in ss['extra']:
+        if new in ss['hidden']:
+            ss['hidden'].remove(new)
+        ss['etf'], ss['new_ticker'] = new, ''
+        return
+    try:
+        if ss.get('demo'):
+            nm = new
+        else:
+            rows, nm = _yahoo(new, 30)
+            if not rows:
+                raise RuntimeError('keine Kursdaten')
+        ss['extra'][new], ss['etf'], ss['new_ticker'] = nm or new, new, ''
+    except Exception as e:
+        ss['add_err'] = 'Ticker „%s“ nicht gefunden (%s).' % (new, e)
+
+
+def cb_rm_etf():
+    ss = st.session_state
+    cur = ss.get('etf')
+    if len(visible_names()) <= 1:
+        return
+    if cur in ss['extra']:
+        ss['extra'].pop(cur)
+    elif cur in NAMES and cur not in ss['hidden']:
+        ss['hidden'].append(cur)
+    rest = visible_names()
+    ss['etf'] = 'XLK' if 'XLK' in rest else next(iter(rest))
+
+
+def cb_restore():
+    st.session_state['hidden'] = []
+
+
+def cb_add_draw(sym):
+    ss = st.session_state
+    tool = ss['tool_' + sym]
+    pts = [{'t': pd.Timestamp(ss['%s_%s_d%d' % (sym, tool, i)]).isoformat(), 'p': float(ss['%s_%s_p%d' % (sym, tool, i)])} for i in range(NEED[tool])]
+    d = {'k': tool, 'pts': pts}
+    if tool == 'txt':
+        d['tx'] = ss.get('%s_tx' % sym, '')
+    ss['draw'].setdefault(sym, []).append(d)
+
+
+def cb_del_draw(sym, i):
+    lst = st.session_state['draw'].get(sym, [])
+    if 0 <= i < len(lst):
+        lst.pop(i)
+
+
+def cb_import_draw():
+    ss = st.session_state
+    up = ss.get('dup')
+    if up is None:
+        return
+    try:
+        data = json.loads(up.getvalue())
+        if not isinstance(data, dict):
+            raise ValueError
+        ss['draw'] = data
+        ss['dup_msg'] = 'Zeichnungen geladen.'
+    except Exception:
+        ss['dup_msg'] = 'Datei ungültig.'
+
+
 # ---------------------------------------------------------------- App
 def app(user, auth):
     ss = st.session_state
     load_user(user)
-    pref = ss['pref']
 
-    names = {**NAMES, **ss['extra']}
+    names = visible_names()
     with st.sidebar:
         st.header('Sektor-ETF Viewer')
         if auth:
             c1, c2 = st.columns([2, 1])
             c1.caption('Angemeldet: **%s**' % user)
-            if c2.button('Abmelden'):
-                for k in list(ss.keys()):
-                    del ss[k]
-                st.rerun()
+            c2.button('Abmelden', on_click=cb_logout)
         if ss.get('store_err'):
             st.error(ss['store_err'])
         elif not _sb():
             st.caption('Hinweis: Ohne Supabase-Speicher gehen Einstellungen und Zeichnungen beim Neustart der App verloren.')
-        demo = st.checkbox('Demodaten (ohne Internet)', value=False)
+        demo = st.checkbox('Demodaten (ohne Internet)', key='demo')
         opts = list(names)
-        etf = st.selectbox('Symbol', opts, index=opts.index(pref['etf']) if pref.get('etf') in opts else opts.index('XLK'),
-                           format_func=lambda s: '%s – %s' % (s, names[s]))
-        c1, c2 = st.columns([3, 1])
-        new = c1.text_input('Ticker hinzufügen', label_visibility='collapsed', placeholder='Ticker hinzufügen').strip().upper()
-        if c2.button('＋') and re.fullmatch(r'[\^A-Z0-9.=\-]{1,12}', new or ''):
-            try:
-                ss['extra'][new] = new if demo else (_yahoo(new, 30)[1] or new)
-                st.rerun()
-            except Exception:
-                st.error('Ticker nicht gefunden')
-        tfs, kinds = ['D', 'W', 'M'], ['candle', 'line']
-        tf = st.radio('Zeitraum', tfs, index=tfs.index(pref.get('tf', 'D')) if pref.get('tf') in tfs else 0, horizontal=True,
-                      format_func={'D': 'Tag', 'W': 'Woche', 'M': 'Monat'}.get)
-        kind = st.radio('Darstellung', kinds, index=kinds.index(pref.get('kind', 'candle')) if pref.get('kind') in kinds else 0, horizontal=True,
-                        format_func={'candle': 'Kerzen', 'line': 'Linie'}.get)
+        etf = st.selectbox('Symbol', opts, key='etf', format_func=lambda s: '%s – %s' % (s, names.get(s, s)))
+        with st.form('addform', clear_on_submit=False):
+            st.text_input('Ticker hinzufügen', key='new_ticker', placeholder='z. B. QQQ oder AAPL')
+            st.form_submit_button('＋ Hinzufügen', on_click=cb_add_ticker)
+        if ss.get('add_err'):
+            st.error(ss['add_err'])
+        st.button('🗑 %s entfernen' % etf, on_click=cb_rm_etf, disabled=len(names) <= 1)
+        if ss['hidden']:
+            st.button('Entfernte Standard-ETFs wiederherstellen (%d)' % len(ss['hidden']), on_click=cb_restore)
+        tf = st.radio('Zeitraum', ['D', 'W', 'M'], key='tf', horizontal=True, format_func={'D': 'Tag', 'W': 'Woche', 'M': 'Monat'}.get)
+        kind = st.radio('Darstellung', ['candle', 'line'], key='kind', horizontal=True, format_func={'candle': 'Kerzen', 'line': 'Linie'}.get)
         st.subheader('Gleitende Durchschnitte')
         a, b_ = st.columns(2)
-        mt, mn = a.selectbox('Typ', ['SMA', 'EMA']), b_.number_input('Länge', 2, 400, 20)
-        if st.button('+ MA'):
-            ss['ma'].append({'t': mt, 'n': int(mn), 'c': ['#ff9800', '#2962ff', '#e91e63', '#9c27b0', '#00bcd4', '#8bc34a'][len(ss['ma']) % 6]})
-            st.rerun()
+        a.selectbox('Typ', ['SMA', 'EMA'], key='mt')
+        b_.number_input('Länge', 2, 400, key='mn')
+        st.button('+ MA', on_click=cb_add_ma)
         for i, m in enumerate(ss['ma']):
-            if st.button('✕ %s %d' % (m['t'], m['n']), key='rm%d' % i):
-                ss['ma'].pop(i)
-                st.rerun()
+            st.button('✕ %s %d' % (m['t'], m['n']), key='rm%d_%s_%d' % (i, m['t'], m['n']), on_click=cb_rm_ma, args=(i,))
         st.subheader('Tabelle')
-        nmax = st.slider('Anzahl Positionen', 10, 120, int(pref.get('nmax', 50)), 10)
-        cols = st.multiselect('Spalten', list(COLS), default=[c for c in pref.get('cols', ['1W %', 'YTD %', 'Tag %']) if c in COLS])
-        if st.button('Daten aktualisieren'):
-            st.cache_data.clear()
-            st.rerun()
+        nmax = st.slider('Anzahl Positionen', 10, 120, step=10, key='nmax')
+        st.multiselect('Spalten', list(COLS), key='cols')
+        cols = [c for c in COLS if c in ss['cols']]  # feste Reihenfolge: Tag, Woche, Monat, YTD ...
+        st.button('Daten aktualisieren', on_click=cb_clear)
     ss['pref'] = {'etf': etf, 'tf': tf, 'kind': kind, 'nmax': nmax, 'cols': cols}
 
     left, right = st.columns([3, 2])
@@ -535,34 +675,37 @@ def app(user, auth):
                 hrows, asof = get_holdings(etf, demo)
             except Exception as e:
                 hrows, asof = [], None
-                st.warning('Positionen nicht verfügbar: %s' % e)
-                up = st.file_uploader('SSGA-Holdings-Datei (.xlsx) manuell hochladen', type='xlsx', key='hup_' + etf)
-                if up:
-                    try:
-                        hrows, asof = holdings_from_bytes(up.getvalue())
-                    except Exception as e2:
-                        st.error(str(e2))
+                if etf in SSGA:
+                    st.warning('Positionen nicht verfügbar: %s' % e)
+                    up = st.file_uploader('SSGA-Holdings-Datei (.xlsx) manuell hochladen', type='xlsx', key='hup_' + etf)
+                    if up:
+                        try:
+                            hrows, asof = holdings_from_bytes(up.getvalue())
+                        except Exception as e2:
+                            st.error(str(e2))
+                else:
+                    st.info(str(e))
             if hrows:
                 st.caption('Positionen, Stand %s – Zeile anklicken für den Chart, Spaltenkopf anklicken zum Sortieren' % asof)
                 with st.spinner('Kurse der Positionen werden geladen …'):
                     rows = holdings_table(tuple(hrows), nmax, demo)
                 if cols and rows:
-                    sdf, sty = make_table(rows, cols)
+                    sdf, _ = make_table(rows, cols)
                     sort_col = '1W %' if '1W %' in cols else cols[0]
                     order = sdf[sort_col].sort_values(ascending=False, na_position='last').index
                     sdf, sty = make_table([rows[i] for i in order], cols)
-                    ev = st.dataframe(sty, hide_index=True, height=620, on_select='rerun',
+                    st.dataframe(summary_table(sdf, cols), hide_index=True, column_config=table_cfg(cols))
+                    ev = st.dataframe(sty, hide_index=True, height=620, on_select='rerun', column_config=table_cfg(cols),
                                       selection_mode='single-row', key='tbl_' + etf)
                     if ev.selection.rows:
                         sym = sdf.iloc[ev.selection.rows[0]]['Ticker']
         with t2:
-            srows = []
-            for s in names:
-                d_ = get_bars(s, 420, demo)
-                srows.append({'Ticker': s, 'Name': names[s], **qrow(d_)})
             if cols:
-                _, sty = make_table(srows, [c for c in cols if c != 'Gewicht'] or ['Tag %'])
-                st.dataframe(sty, hide_index=True)
+                srows = sector_rows(tuple(names.items()), demo)
+                scols = [c for c in cols if c != 'Gewicht'] or ['Tag %']
+                sdf2, sty = make_table(srows, scols)
+                st.dataframe(summary_table(sdf2, scols), hide_index=True, column_config=table_cfg(scols))
+                st.dataframe(sty, hide_index=True, column_config=table_cfg(scols))
 
     # ---- linke Seite: Chart
     with left:
@@ -580,32 +723,23 @@ def app(user, auth):
 
         with st.expander('Zeichnung hinzufügen', expanded=False):
             tool = st.selectbox('Werkzeug', list(TOOLS), format_func=TOOLS.get, key='tool_' + sym)
-            dflt, pts = default_points(tool, df), []
+            dflt = default_points(tool, df)
             for i in range(NEED[tool]):
                 c1, c2 = st.columns(2)
-                dd = c1.date_input('Punkt %d – Datum' % (i + 1), value=dflt[i][0], key='%s_%s_d%d' % (sym, tool, i))
-                pp = c2.number_input('Punkt %d – Preis' % (i + 1), value=float(dflt[i][1]), format='%.2f', key='%s_%s_p%d' % (sym, tool, i))
-                pts.append({'t': pd.Timestamp(dd).isoformat(), 'p': float(pp)})
-            tx = st.text_input('Text', key='%s_tx' % sym) if tool == 'txt' else ''
-            if st.button('Hinzufügen', key='add_' + sym):
-                drawings.append({'k': tool, 'pts': pts, **({'tx': tx} if tool == 'txt' else {})})
-                st.rerun()
+                c1.date_input('Punkt %d – Datum' % (i + 1), value=dflt[i][0], key='%s_%s_d%d' % (sym, tool, i))
+                c2.number_input('Punkt %d – Preis' % (i + 1), value=float(dflt[i][1]), format='%.2f', key='%s_%s_p%d' % (sym, tool, i))
+            if tool == 'txt':
+                st.text_input('Text', key='%s_tx' % sym)
+            st.button('Hinzufügen', key='add_' + sym, on_click=cb_add_draw, args=(sym,))
         if drawings:
             with st.expander('Zeichnungen (%d)' % len(drawings), expanded=True):
                 for i, d in enumerate(drawings):
-                    if st.button('✕ %s %d' % (TOOLS[d['k']], i + 1), key='del_%s_%d' % (sym, i)):
-                        drawings.pop(i)
-                        st.rerun()
+                    st.button('✕ %s %d' % (TOOLS[d['k']], i + 1), key='del_%s_%d_%d' % (sym, i, len(drawings)), on_click=cb_del_draw, args=(sym, i))
         with st.expander('Zeichnungen sichern / laden'):
             st.download_button('Sichern (JSON)', json.dumps(ss['draw']), 'zeichnungen.json', 'application/json')
-            up = st.file_uploader('Laden', type='json', key='dup')
-            if up and ss.get('dup_id') != up.file_id:
-                try:
-                    ss['draw'] = json.loads(up.getvalue())
-                    ss['dup_id'] = up.file_id
-                    st.rerun()
-                except Exception:
-                    st.error('Datei ungültig')
+            st.file_uploader('Laden', type='json', key='dup', on_change=cb_import_draw)
+            if ss.get('dup_msg'):
+                st.caption(ss['dup_msg'])
 
 
 def main():
